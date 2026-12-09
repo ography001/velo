@@ -19,16 +19,16 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.OutputStreamWriter;
-import java.io.Writer;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -36,27 +36,34 @@ import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Velo pairing + file saving.
  *
- * Pairing: the host advertises "velo-<code>" over mDNS and listens on a TCP port.
- * The joiner types the code, finds the service, connects and says "HELLO <code>".
- * After that the socket just relays the WebRTC offer/answer (one JSON line each way).
- * Once the data channel is open, JS calls stop() and this whole thing is torn down.
+ * The host listens on ONE TCP port (8765 if free) and advertises "velo-<code>" over mDNS.
+ *  - Another phone running Velo finds it by the code, connects, and sends the line "HELLO <code>".
+ *  - A computer's browser opens http://<phone-ip>:<port> (this plugin serves the app page itself),
+ *    the page opens a WebSocket back to the same port, and sends the text "HELLO <code>".
+ * Either way the connection then just relays the WebRTC offer/answer (one JSON message each way).
+ * Once the data channel is open, JS calls stop() and everything here is torn down.
  */
 @CapacitorPlugin(name = "Velo")
 public class VeloPlugin extends Plugin {
 
     private static final String SERVICE_TYPE = "_velo._tcp.";
+    private static final int PREFERRED_PORT = 8765;
+    private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final Pattern MDNS_NAME = Pattern.compile("[0-9a-fA-F-]{36}\\.local");
 
     private final ExecutorService io = Executors.newCachedThreadPool();
@@ -69,8 +76,10 @@ public class VeloPlugin extends Plugin {
 
     private ServerSocket server;
     private Socket sock;
-    private Writer out;
+    private Peer peer;
+    private volatile boolean paired;
     private int session = 0; // bumped on every start/stop so stale threads/callbacks bail out
+    private byte[] page;
 
     @Override
     public void load() {
@@ -89,70 +98,238 @@ public class VeloPlugin extends Plugin {
     }
 
     /* ------------------------------------------------------------------ */
+    /*  Message transports                                                 */
+    /* ------------------------------------------------------------------ */
+
+    private interface Peer {
+        String read() throws IOException;          // next message; null at end of stream
+        void write(String msg) throws IOException;
+        InetAddress remote();
+    }
+
+    /** Phone-to-phone: one message per line. */
+    private static class RawPeer implements Peer {
+        private final Socket s; private final InputStream in; private final OutputStream os;
+        RawPeer(Socket s, InputStream in, OutputStream os) { this.s = s; this.in = in; this.os = os; }
+        public String read() throws IOException { return readLine(in); }
+        public void write(String m) throws IOException {
+            synchronized (os) { os.write((m + "\n").getBytes(StandardCharsets.UTF_8)); os.flush(); }
+        }
+        public InetAddress remote() { return s.getInetAddress(); }
+    }
+
+    /** Browser-to-phone: minimal RFC 6455 server side (text frames only). */
+    private static class WsPeer implements Peer {
+        private final Socket s; private final InputStream in; private final OutputStream os;
+        WsPeer(Socket s, InputStream in, OutputStream os) { this.s = s; this.in = in; this.os = os; }
+
+        private int rd() throws IOException { int b = in.read(); if (b < 0) throw new EOFException(); return b; }
+        private void fully(byte[] b) throws IOException { int n = 0; while (n < b.length) { int r = in.read(b, n, b.length - n); if (r < 0) throw new EOFException(); n += r; } }
+
+        public String read() throws IOException {
+            ByteArrayOutputStream msg = null;
+            while (true) {
+                int b0 = rd(), b1 = rd();
+                int op = b0 & 0x0f; boolean fin = (b0 & 0x80) != 0, masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7f;
+                if (len == 126) len = (rd() << 8) | rd();
+                else if (len == 127) { len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | rd(); }
+                if (len > 1_000_000) throw new IOException("frame too large");
+                byte[] mask = new byte[4];
+                if (masked) fully(mask);
+                byte[] p = new byte[(int) len];
+                fully(p);
+                if (masked) for (int i = 0; i < p.length; i++) p[i] ^= mask[i & 3];
+
+                if (op == 8) return null;                       // close
+                if (op == 9) { frame(10, p); continue; }        // ping -> pong
+                if (op == 10) continue;                         // pong
+                if (op == 1 || (op == 0 && msg != null)) {
+                    if (op == 1) msg = new ByteArrayOutputStream();
+                    msg.write(p, 0, p.length);
+                    if (fin) return new String(msg.toByteArray(), StandardCharsets.UTF_8);
+                }
+            }
+        }
+
+        public void write(String m) throws IOException { frame(1, m.getBytes(StandardCharsets.UTF_8)); }
+
+        private void frame(int op, byte[] p) throws IOException {
+            ByteArrayOutputStream h = new ByteArrayOutputStream();
+            h.write(0x80 | op);
+            if (p.length < 126) h.write(p.length);
+            else if (p.length < 65536) { h.write(126); h.write(p.length >> 8); h.write(p.length & 0xff); }
+            else { h.write(127); for (int i = 7; i >= 0; i--) h.write((int) (((long) p.length) >> (8 * i)) & 0xff); }
+            synchronized (os) { os.write(h.toByteArray()); os.write(p); os.flush(); }
+        }
+        public InetAddress remote() { return s.getInetAddress(); }
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        int c;
+        while ((c = in.read()) >= 0) {
+            if (c == '\n') return new String(b.toByteArray(), StandardCharsets.UTF_8).replace("\r", "");
+            if (b.size() > 1_000_000) throw new IOException("line too long");
+            b.write(c);
+        }
+        return b.size() == 0 ? null : new String(b.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /* ------------------------------------------------------------------ */
     /*  Pairing                                                            */
     /* ------------------------------------------------------------------ */
+
+    private static ServerSocket openServer() throws IOException {
+        try {
+            ServerSocket s = new ServerSocket();
+            s.setReuseAddress(true);
+            s.bind(new InetSocketAddress(PREFERRED_PORT));
+            return s;
+        } catch (IOException busy) {
+            return new ServerSocket(0);
+        }
+    }
 
     @PluginMethod
     public void startHost(final PluginCall call) {
         final String code = call.getString("code");
         if (code == null || !code.matches("\\d{4}")) { call.reject("Bad code"); return; }
         final int my = reset();
+
+        final ServerSocket ss;
+        try { ss = openServer(); } catch (IOException e) { call.reject("Couldn’t open a network port"); return; }
+        synchronized (lock) {
+            if (my != session) { closeQuietly(ss); return; }
+            server = ss;
+        }
         mcast.acquire();
-        call.resolve(); // failures after this point are reported through the "error" event
+
+        JSObject res = new JSObject();
+        res.put("port", ss.getLocalPort());
+        String ip = localIp();
+        if (ip != null) res.put("url", "http://" + ip + ":" + ss.getLocalPort());
+        call.resolve(res); // failures after this point are reported through the "error" event
 
         io.execute(() -> {
-            try {
-                ServerSocket ss = new ServerSocket(0);
-                synchronized (lock) {
-                    if (my != session) { ss.close(); return; }
-                    server = ss;
+            NsdServiceInfo info = new NsdServiceInfo();
+            info.setServiceName("velo-" + code);
+            info.setServiceType(SERVICE_TYPE);
+            info.setPort(ss.getLocalPort());
+            regListener = new NsdManager.RegistrationListener() {
+                @Override public void onServiceRegistered(NsdServiceInfo i) {}
+                @Override public void onRegistrationFailed(NsdServiceInfo i, int e) {
+                    // browsers can still join by address, so don't treat this as fatal
                 }
+                @Override public void onServiceUnregistered(NsdServiceInfo i) {}
+                @Override public void onUnregistrationFailed(NsdServiceInfo i, int e) {}
+            };
+            try { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, regListener); } catch (Exception ignored) {}
 
-                NsdServiceInfo info = new NsdServiceInfo();
-                info.setServiceName("velo-" + code);
-                info.setServiceType(SERVICE_TYPE);
-                info.setPort(ss.getLocalPort());
-                regListener = new NsdManager.RegistrationListener() {
-                    @Override public void onServiceRegistered(NsdServiceInfo i) {}
-                    @Override public void onRegistrationFailed(NsdServiceInfo i, int e) {
-                        if (my == session) emit("error", "Couldn’t advertise on this network.");
-                    }
-                    @Override public void onServiceUnregistered(NsdServiceInfo i) {}
-                    @Override public void onUnregistrationFailed(NsdServiceInfo i, int e) {}
-                };
-                nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, regListener);
-
-                int bad = 0;
+            final AtomicInteger bad = new AtomicInteger();
+            try {
                 while (my == session) {
-                    Socket s = ss.accept(); // closed by reset() to break out
-                    s.setSoTimeout(5000);
-                    BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
-                    String line;
-                    try { line = r.readLine(); } catch (IOException e) { line = null; }
-
-                    if (line != null && line.equals("HELLO " + code)) {
-                        s.setSoTimeout(0);
-                        synchronized (lock) {
-                            if (my != session) { s.close(); return; }
-                            sock = s;
-                            out = new OutputStreamWriter(s.getOutputStream(), "UTF-8");
-                        }
-                        stopAdvertising();   // code is single-use
-                        ss.close();
-                        emit("peer", null);
-                        readLoop(r, my);
-                        return;
-                    }
-                    closeQuietly(s);
-                    if (++bad >= 3) {
-                        if (my == session) { emit("error", "Too many wrong attempts. Start again."); shutdown(); }
-                        return;
-                    }
+                    handleConn(ss.accept(), code, my, bad, ss);
                 }
             } catch (IOException e) {
-                if (my == session) emit("error", "Pairing stopped unexpectedly.");
+                if (my == session && !paired) emit("error", "Pairing stopped unexpectedly.");
             }
         });
+    }
+
+    /** One incoming connection: raw phone socket, WebSocket from a browser, or a plain page request. */
+    private void handleConn(final Socket s, final String code, final int my, final AtomicInteger bad, final ServerSocket ss) {
+        io.execute(() -> {
+            try {
+                s.setSoTimeout(5000);
+                InputStream in = new BufferedInputStream(s.getInputStream());
+                OutputStream os = s.getOutputStream();
+                String first = readLine(in);
+                if (first == null) { s.close(); return; }
+
+                Peer p; String hello;
+                if (first.startsWith("GET ")) {
+                    Map<String, String> h = readHeaders(in);
+                    String key = h.get("sec-websocket-key");
+                    if (key == null || !"websocket".equalsIgnoreCase(h.get("upgrade"))) {
+                        servePage(first, os);
+                        s.close();
+                        return;
+                    }
+                    MessageDigest sha = MessageDigest.getInstance("SHA-1");
+                    String accept = Base64.encodeToString(sha.digest((key + WS_GUID).getBytes(StandardCharsets.US_ASCII)), Base64.NO_WRAP);
+                    os.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                            + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    os.flush();
+                    p = new WsPeer(s, in, os);
+                    hello = p.read();
+                } else {
+                    p = new RawPeer(s, in, os);
+                    hello = first;
+                }
+
+                if (hello == null || !hello.equals("HELLO " + code)) {
+                    closeQuietly(s);
+                    if (bad.incrementAndGet() >= 3 && my == session) {
+                        emit("error", "Too many wrong attempts. Start again.");
+                        shutdown();
+                    }
+                    return;
+                }
+                s.setSoTimeout(0);
+                synchronized (lock) {
+                    if (my != session || sock != null) { s.close(); return; }
+                    sock = s;
+                    peer = p;
+                    paired = true;
+                }
+                stopAdvertising();   // the code is single-use
+                closeQuietly(ss);
+                emit("peer", null);
+                readLoop(p, my);
+            } catch (Exception e) {
+                closeQuietly(s);
+            }
+        });
+    }
+
+    private static Map<String, String> readHeaders(InputStream in) throws IOException {
+        Map<String, String> h = new HashMap<>();
+        for (int i = 0; i < 64; i++) {
+            String line = readLine(in);
+            if (line == null || line.isEmpty()) break;
+            int c = line.indexOf(':');
+            if (c > 0) h.put(line.substring(0, c).trim().toLowerCase(Locale.ROOT), line.substring(c + 1).trim());
+        }
+        return h;
+    }
+
+    private synchronized byte[] loadPage() throws IOException {
+        if (page == null) {
+            InputStream is = getContext().getAssets().open("public/index.html");
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192]; int n;
+            while ((n = is.read(buf)) > 0) b.write(buf, 0, n);
+            is.close();
+            page = b.toByteArray();
+        }
+        return page;
+    }
+
+    private void servePage(String requestLine, OutputStream os) throws IOException {
+        String[] parts = requestLine.split(" ");
+        String path = parts.length > 1 ? parts[1] : "/";
+        byte[] body; String status;
+        if (path.equals("/") || path.startsWith("/?") || path.equals("/index.html")) {
+            try { body = loadPage(); status = "200 OK"; }
+            catch (IOException e) { body = "Page unavailable".getBytes(StandardCharsets.UTF_8); status = "500 Internal Server Error"; }
+        } else {
+            body = "Not found".getBytes(StandardCharsets.UTF_8); status = "404 Not Found";
+        }
+        os.write(("HTTP/1.1 " + status + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + body.length
+                + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        os.write(body);
+        os.flush();
     }
 
     @SuppressWarnings("deprecation")
@@ -202,36 +379,35 @@ public class VeloPlugin extends Plugin {
             try {
                 Socket s = new Socket();
                 s.connect(new InetSocketAddress(host, port), 5000);
+                RawPeer p = new RawPeer(s, new BufferedInputStream(s.getInputStream()), s.getOutputStream());
                 synchronized (lock) {
                     if (my != session || sock != null) { s.close(); return; }
                     sock = s;
-                    out = new OutputStreamWriter(s.getOutputStream(), "UTF-8");
-                    out.write("HELLO " + code + "\n");
-                    out.flush();
+                    peer = p;
                 }
+                p.write("HELLO " + code);
                 stopDiscovery();
-                readLoop(new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8")), my);
+                readLoop(p, my);
             } catch (IOException e) {
                 if (my == session) emit("error", "Found the device but couldn’t connect.");
             }
         });
     }
 
-    /** Relay one JSON line (offer or answer) to the other device. */
+    /** Relay one JSON message (offer or answer) to the other device. */
     @PluginMethod
     public void signal(final PluginCall call) {
         final String msg = call.getString("msg");
         if (msg == null) { call.reject("No message"); return; }
         io.execute(() -> {
             try {
+                Peer p;
+                synchronized (lock) { p = peer; }
                 // WebView hides LAN IPs behind "<uuid>.local" names. Swap in the real address
-                // so the other phone doesn't depend on mDNS resolution inside WebRTC.
+                // so the other side doesn't depend on mDNS resolution inside WebRTC.
                 String ip = localIp();
                 String fixed = ip == null ? msg : MDNS_NAME.matcher(msg).replaceAll(Matcher.quoteReplacement(ip));
-                synchronized (lock) {
-                    out.write(fixed + "\n");
-                    out.flush();
-                }
+                p.write(fixed);
                 call.resolve();
             } catch (Exception e) {
                 call.reject("Send failed");
@@ -245,10 +421,13 @@ public class VeloPlugin extends Plugin {
         call.resolve();
     }
 
-    private void readLoop(BufferedReader r, int my) {
+    private void readLoop(Peer p, int my) {
         try {
             String line;
-            while (my == session && (line = r.readLine()) != null) {
+            while (my == session && (line = p.read()) != null) {
+                // A browser's candidates are also hidden behind .local names; we know its real address.
+                InetAddress a = p.remote();
+                if (a instanceof Inet4Address) line = MDNS_NAME.matcher(line).replaceAll(Matcher.quoteReplacement(a.getHostAddress()));
                 emit("signal", null, "msg", line);
             }
         } catch (IOException ignored) {}
@@ -261,7 +440,8 @@ public class VeloPlugin extends Plugin {
             my = ++session;
             closeQuietly(server); server = null;
             closeQuietly(sock);   sock = null;
-            out = null;
+            peer = null;
+            paired = false;
         }
         stopAdvertising();
         stopDiscovery();

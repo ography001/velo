@@ -104,54 +104,70 @@ function card(f,cls){const c=document.createElement('div');c.className='card '+c
 
 /* ---------- connection ---------- */
 let pc,ch,myPin,link=false;
-/* Native pairing plugin (VeloPlugin.java). null when opened in a normal browser. */
+/* Velo = native plugin (only inside the Android app). */
 const Velo=window.Capacitor&&Capacitor.isNativePlatform&&Capacitor.isNativePlatform()?Capacitor.registerPlugin('Velo'):null;
+/* Net = one interface for both worlds: the app talks to the plugin, a plain browser talks to the phone over a WebSocket. */
+const Net=Velo?{on:(e,f)=>Velo.addListener(e,f),startHost:o=>Velo.startHost(o),join:o=>Velo.join(o),signal:o=>Velo.signal(o),stop:()=>Velo.stop()}
+:{addr:'',ws:null,L:{},on(e,f){this.L[e]=f},
+  join({code}){this.stop();let open=false;const w=this.ws=new WebSocket('ws://'+this.addr);
+   w.onopen=()=>{open=true;w.send('HELLO '+code)};
+   w.onmessage=e=>this.L.signal&&this.L.signal({msg:e.data});
+   w.onclose=()=>{if(this.ws===w&&!link&&this.L.error)this.L.error({message:open?'The phone didn’t accept that. Check the code and try again.':'Couldn’t reach the phone at that address. Same Wi-Fi?'})};
+   return Promise.resolve()},
+  signal({msg}){this.ws.send(msg);return Promise.resolve()},
+  stop(){const w=this.ws;this.ws=null;if(w)try{w.close()}catch(e){}}};
 const pin=()=>String(crypto.getRandomValues(new Uint32Array(1))[0]%10000).padStart(4,'0');
 function setStatus(on,t){link=on;$('#st').className=on?'on':'';$('#st span').textContent=t;$('#pairBtn').lastChild.textContent=on?'Re-pair':'Pair'}
 function mk(){if(pc)pc.close();pc=new RTCPeerConnection({iceServers:[]});pc.oniceconnectionstatechange=()=>{if(!link)$('#st span').textContent='ICE '+pc.iceConnectionState};
  pc.onconnectionstatechange=()=>{if(['failed','disconnected','closed'].includes(pc.connectionState)){setStatus(false,'Disconnected')}}}
 const gathered=()=>new Promise(r=>{if(pc.iceGatheringState==='complete')return r();pc.addEventListener('icegatheringstatechange',()=>pc.iceGatheringState==='complete'&&r());setTimeout(r,4000)});
 function wire(c){ch=c;c.binaryType='arraybuffer';c.bufferedAmountLowThreshold=262144;
- c.onopen=()=>{setStatus(true,'Connected');sheet.hidden=true;Velo&&Velo.stop();toast('Paired. Throw something!')};
+ c.onopen=()=>{setStatus(true,'Connected');sheet.hidden=true;Net.stop();toast('Paired. Throw something!')};
  c.onclose=()=>{setStatus(false,'Disconnected');abortRx()};c.onmessage=onMsg}
 
 const box=(h,b)=>{sheet.hidden=false;sheet.innerHTML='<div class="box"><h2>'+h+'</h2>'+b+'</div>'};
 const er=(t,bad=true)=>{const e=$('#er');if(e){e.className=bad?'err':'';e.textContent=t}};
-const cancel=()=>{Velo&&Velo.stop();sheet.hidden=true};
-const send=o=>Velo.signal({msg:JSON.stringify(o)});
+const cancel=()=>{Net.stop();sheet.hidden=true};
+const send=o=>Net.signal({msg:JSON.stringify(o)});
+/* true when this page was served by the phone itself (so its address is already known) */
+const servedByPhone=!Velo&&location.protocol==='http:'&&!!location.host&&!/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 
-function menu(){if(!Velo){toast('Pairing only works in the Android app');return}
+function menu(){if(!Velo){join();return}
  box('Pair devices','<p>Both devices must be on the same Wi-Fi or hotspot. No internet needed. One device hosts and shows a 4-digit code; the other joins by typing it.</p><div class="row"><button class="pri" id="bh">'+ic('radio')+'Host</button><button id="bj">'+ic('login')+'Join</button><button id="bx">'+ic('x')+'Close</button></div>');
  $('#bh').onclick=host;$('#bj').onclick=join;$('#bx').onclick=()=>sheet.hidden=true}
 
 async function host(){
  mk();wire(pc.createDataChannel('velo'));myPin=pin();
- box('Host','<p>Enter this code on the other device.</p><div class="pin">'+myPin+'</div><p id="er">Waiting for the other device…</p><div class="row"><button id="bx">Cancel</button></div>');
+ box('Host','<p>Enter this code on the other device.</p><div class="pin">'+myPin+'</div><p class="sz" id="url"></p><p id="er">Waiting for the other device…</p><div class="row"><button id="bx">Cancel</button></div>');
  $('#bx').onclick=cancel;
- try{await Velo.startHost({code:myPin})}catch(e){er('Couldn’t start. Is Wi-Fi on?')}}
+ try{const r=await Net.startHost({code:myPin});const u=$('#url');if(r&&r.url&&u)u.textContent='On a computer? Open '+r.url+' in its browser and enter the code there.'}
+ catch(e){er('Couldn’t start. Is Wi-Fi on?')}}
 
 function join(){
- box('Join','<p>Enter the 4-digit code shown on the other device.</p><input class="p" id="hp" inputmode="numeric" maxlength="4" placeholder="0000"><div class="row"><button class="pri" id="go">Pair</button><button id="bx">Cancel</button></div><p id="er"></p>');
- $('#bx').onclick=cancel;$('#hp').focus();
+ const need=!Velo&&!servedByPhone;
+ box('Join',(Velo?'<p>Enter the 4-digit code shown on the other device.</p>':'<p>On the phone: open Velo, tap Pair → Host. Then enter the code it shows'+(need?' and the address under it.':'.')+'</p>')
+  +(need?'<input id="ad" placeholder="192.168.1.23:8765" inputmode="url" style="margin-bottom:8px">':'')
+  +'<input class="p" id="hp" inputmode="numeric" maxlength="4" placeholder="0000"><div class="row"><button class="pri" id="go">Pair</button><button id="bx">Cancel</button></div><p id="er"></p>');
+ $('#bx').onclick=cancel;(need?$('#ad'):$('#hp')).focus();
  $('#go').onclick=async()=>{const c=$('#hp').value.trim();if(!/^\d{4}$/.test(c))return er('Enter the 4 digits.');
+  if(!Velo){let a=servedByPhone?location.host:$('#ad').value.trim().replace(/^https?:\/\//,'').replace(/\/.*$/,'');
+   if(!a)return er('Enter the phone’s address.');if(!a.includes(':'))a+=':8765';Net.addr=a}
   mk();pc.ondatachannel=e=>wire(e.channel);er('Looking for that device…',false);
-  try{await Velo.join({code:c})}catch(e){er('Couldn’t search the network. Is Wi-Fi on?')}}}
+  try{await Net.join({code:c})}catch(e){er('Couldn’t search the network. Is Wi-Fi on?')}}}
 
-/* native → JS events */
-if(Velo){
- /* host: a joiner typed the right code. Ask before offering. */
- Velo.addListener('peer',()=>{
-  box('Pair with this device?','<p>Someone entered your code. Accept only if it’s your other device.</p><div class="row"><button class="pri" id="ok">Accept</button><button id="no">Reject</button></div><p id="er"></p>');
-  $('#no').onclick=cancel;
-  $('#ok').onclick=async()=>{$('#ok').disabled=true;er('Connecting…',false);
-   try{await pc.setLocalDescription(await pc.createOffer());await gathered();await send({type:'offer',sdp:pc.localDescription.sdp})}catch(e){er('Pairing failed. Try again.')}}});
- /* both: SDP from the other side, relayed by the native socket */
- Velo.addListener('signal',async e=>{try{const m=JSON.parse(e.msg);
-  if(m.type==='answer')await pc.setRemoteDescription(m);
-  else if(m.type==='offer'){er('Connecting…',false);await pc.setRemoteDescription(m);await pc.setLocalDescription(await pc.createAnswer());await gathered();await send({type:'answer',sdp:pc.localDescription.sdp})}
- }catch(err){er('Pairing failed. Try again.')}});
- Velo.addListener('error',e=>er(e.message||'Pairing failed.'));
-}
+/* events from the other side (native plugin or WebSocket) */
+/* host: a joiner typed the right code. Ask before offering. */
+Net.on('peer',()=>{
+ box('Pair with this device?','<p>Someone entered your code. Accept only if it’s your other device.</p><div class="row"><button class="pri" id="ok">Accept</button><button id="no">Reject</button></div><p id="er"></p>');
+ $('#no').onclick=cancel;
+ $('#ok').onclick=async()=>{$('#ok').disabled=true;er('Connecting…',false);
+  try{await pc.setLocalDescription(await pc.createOffer());await gathered();await send({type:'offer',sdp:pc.localDescription.sdp})}catch(e){er('Pairing failed. Try again.')}}});
+/* both: SDP from the other side */
+Net.on('signal',async e=>{try{const m=JSON.parse(e.msg);
+ if(m.type==='answer')await pc.setRemoteDescription(m);
+ else if(m.type==='offer'){er('Connecting…',false);await pc.setRemoteDescription(m);await pc.setLocalDescription(await pc.createAnswer());await gathered();await send({type:'answer',sdp:pc.localDescription.sdp})}
+}catch(err){er('Pairing failed. Try again.')}});
+Net.on('error',e=>er(e.message||'Pairing failed.'));
 $('#pairBtn').onclick=menu;
 
 /* ---------- send ---------- */
@@ -191,12 +207,12 @@ $('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
 stage.ondragover=e=>e.preventDefault();stage.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)};
 
 /* ---------- receive ---------- */
-/* Chunks are streamed to Downloads/Velo through the native plugin, not held in memory. */
+/* In the app, chunks stream to Downloads/Velo through the plugin. In a browser they're kept in memory and saved with a button. */
 let rx=null,wq=Promise.resolve();const FLUSH=524288;
 const b64=blob=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result.slice(f.result.indexOf(',')+1));f.readAsDataURL(blob)});
 function flush(w){if(!w.buf.length)return;const blob=new Blob(w.buf);w.buf=[];w.len=0;
  wq=wq.then(()=>b64(blob)).then(data=>Velo.writeChunk({id:w.id,data})).catch(()=>{w.bad=true})}
-function abortRx(){if(!rx)return;const w=rx;rx=null;w.g.remove();wq=wq.then(()=>Velo.endFile({id:w.id,ok:false})).catch(()=>{})}
+function abortRx(){if(!rx)return;const w=rx;rx=null;w.g.remove();if(Velo)wq=wq.then(()=>Velo.endFile({id:w.id,ok:false})).catch(()=>{})}
 function onMsg(e){if(typeof e.data==='string'){const m=JSON.parse(e.data);
   if(m.t==='meta'){const r=R(),side=OPP[m.edge],g=card(m,'ghost'),b=document.createElement('div');b.className='bar';b.innerHTML='<i></i>';g.append(b);stage.appendChild(g);
    const cw=168,chh=90,cross=side==='left'||side==='right'?clamp(m.pos*r.height-chh/2,10,r.height-chh-10):clamp(m.pos*r.width-cw/2,10,r.width-cw-10);
@@ -205,12 +221,14 @@ function onMsg(e){if(typeof e.data==='string'){const m=JSON.parse(e.data);
    const spd=Math.max(.3,Math.hypot(m.v.x*r.width,m.v.y*r.height)),dur=clamp(Math.hypot(ex-sx,ey-sy)/spd,350,1100);
    edgeFlash(side,true);setTimeout(()=>edgeFlash(side,false),500);
    g.style.transform=`translate(${ex}px,${ey}px)`;g.animate([{transform:`translate(${sx}px,${sy}px)`},{transform:`translate(${ex}px,${ey}px)`}],{duration:dur,easing:'cubic-bezier(.1,.8,.2,1)'});
-   rx={m,g,bar:b.firstChild,id:m.id,buf:[],len:0,got:0,bad:false};{const w=rx;wq=wq.then(()=>Velo.beginFile({id:w.id,name:w.m.name})).catch(()=>{w.bad=true})}}
-  else if(m.t==='end'&&rx){const w=rx,{m:mm,g}=w;rx=null;flush(w);
-   g.animate([{opacity:1},{opacity:0}],{duration:250}).onfinish=()=>g.remove();wq=wq.then(()=>Velo.endFile({id:w.id,ok:!w.bad})).then(()=>w.bad?toast('Couldn’t save '+mm.name):tray(mm)).catch(()=>toast('Couldn’t save '+mm.name))}}
- else if(rx){rx.buf.push(e.data);rx.len+=e.data.byteLength;rx.got++;if(rx.len>=FLUSH)flush(rx);rx.bar.style.width=Math.min(100,rx.got/Math.max(rx.m.n,1)*100)+'%'}}
-function tray(m){const it=document.createElement('div');it.className='it';
- const n=document.createElement('div');n.className='nm';n.textContent=m.name+' · '+fmt(m.size);
- const s=document.createElement('span');s.className='sz';s.textContent='Saved to Downloads/Velo';
- it.append(n,s);$('#list').prepend(it);toast('Received '+m.name)}
+   rx={m,g,bar:b.firstChild,id:m.id,buf:[],parts:[],len:0,got:0,bad:false};if(Velo){const w=rx;wq=wq.then(()=>Velo.beginFile({id:w.id,name:w.m.name})).catch(()=>{w.bad=true})}}
+  else if(m.t==='end'&&rx){const w=rx,{m:mm,g}=w;rx=null;
+   g.animate([{opacity:1},{opacity:0}],{duration:250}).onfinish=()=>g.remove();if(Velo){flush(w);wq=wq.then(()=>Velo.endFile({id:w.id,ok:!w.bad})).then(()=>w.bad?toast('Couldn’t save '+mm.name):tray(mm)).catch(()=>toast('Couldn’t save '+mm.name))}else tray(mm,new Blob(w.parts,{type:mm.type||'application/octet-stream'}))}}
+ else if(rx){if(Velo){rx.buf.push(e.data);rx.len+=e.data.byteLength;if(rx.len>=FLUSH)flush(rx)}else rx.parts.push(e.data);rx.got++;rx.bar.style.width=Math.min(100,rx.got/Math.max(rx.m.n,1)*100)+'%'}}
+function tray(m,blob){const it=document.createElement('div');it.className='it';
+ const n=document.createElement('div');n.className='nm';n.textContent=m.name+' · '+fmt(m.size);it.append(n);
+ if(blob){const b=document.createElement('button');b.innerHTML=ic('download')+'Save';
+  b.onclick=()=>{const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=m.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000)};it.append(b)}
+ else{const s=document.createElement('span');s.className='sz';s.textContent='Saved to Downloads/Velo';it.append(s)}
+ $('#list').prepend(it);toast('Received '+m.name)}
 </script></body></html>
