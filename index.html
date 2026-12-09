@@ -13,6 +13,7 @@ header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:
 #st i{width:8px;height:8px;border-radius:50%;background:var(--mu)}#st.on i{background:#3ecf8e;box-shadow:0 0 8px #3ecf8e}
 button,.btn{font:inherit;color:var(--tx);background:var(--pn);border:1px solid var(--ln);border-radius:8px;padding:8px 14px;cursor:pointer}
 button.pri{background:var(--ac);border-color:var(--ac);color:#fff}
+#pct{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;background:var(--ac);color:#fff;font:600 14px system-ui;padding:6px 14px;border-radius:20px;box-shadow:0 4px 14px #0004}#pct[hidden]{display:none}.pc{font-size:12px;margin-top:4px;font-weight:600}
 #prog{height:2px;background:var(--ac);width:0;transition:width .15s}
 #stage{flex:1;position:relative;overflow:hidden;background-image:linear-gradient(var(--ln) 1px,transparent 1px),linear-gradient(90deg,var(--ln) 1px,transparent 1px);background-size:48px 48px;background-position:center}
 .edge{position:absolute;opacity:0;transition:opacity .15s;pointer-events:none;z-index:2}
@@ -79,7 +80,7 @@ textarea,input{border-radius:10px}
 <symbol id="i-login" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" x2="3" y1="12" y2="12"/></symbol>
 </defs></svg>
 <header><span class="logo"><svg class="ic" width="18" height="18" style="color:var(--ac)"><use href="#i-zap"/></svg>ve<b>lo</b></span><span id="st"><i></i><span>Not paired</span></span><button id="pairBtn" class="pri"><svg class="ic" width="16" height="16"><use href="#i-link"/></svg><span>Pair</span></button></header>
-<div id="prog"></div>
+<div id="prog"></div><div id="pct" hidden></div>
 <div id="stage">
  <div class="edge left"></div><div class="edge right"></div><div class="edge top"></div><div class="edge bottom"></div>
  <div id="empty"><div class="ring"><svg class="ic" width="26" height="26"><use href="#i-upload"/></svg></div><div>Pair a device, then pick a file.<br>Drag it to any edge to throw it.</div>
@@ -120,11 +121,11 @@ const Net=Velo?{on:(e,f)=>Velo.addListener(e,f),startHost:o=>Velo.startHost(o),j
 const pin=()=>String(crypto.getRandomValues(new Uint32Array(1))[0]%10000).padStart(4,'0');
 function setStatus(on,t){link=on;$('#st').className=on?'on':'';$('#st span').textContent=t;$('#pairBtn').lastChild.textContent=on?'Re-pair':'Pair'}
 function mk(){if(pc)pc.close();pc=new RTCPeerConnection({iceServers:[]});pc.oniceconnectionstatechange=()=>{if(!link)$('#st span').textContent='ICE '+pc.iceConnectionState};
- pc.onconnectionstatechange=()=>{if(['failed','disconnected','closed'].includes(pc.connectionState)){setStatus(false,'Disconnected')}}}
+ pc.onconnectionstatechange=()=>{if(['failed','closed'].includes(pc.connectionState)){setStatus(false,'Disconnected')}}}
 const gathered=()=>new Promise(r=>{if(pc.iceGatheringState==='complete')return r();pc.addEventListener('icegatheringstatechange',()=>pc.iceGatheringState==='complete'&&r());setTimeout(r,4000)});
-function wire(c){ch=c;c.binaryType='arraybuffer';c.bufferedAmountLowThreshold=4194304;
- c.onopen=()=>{setStatus(true,'Connected');sheet.hidden=true;Net.stop();toast('Paired. Throw something!')};
- c.onclose=()=>{setStatus(false,'Disconnected');abortRx()};c.onmessage=onMsg}
+function wire(c){ch=c;c.binaryType='arraybuffer';c.bufferedAmountLowThreshold=1048576;
+ c.onopen=()=>{setStatus(true,'Connected');clearInterval(window.ka);window.ka=setInterval(()=>{try{c.readyState==='open'&&c.send('{"t":"ping"}')}catch(e){}},4000);sheet.hidden=true;Net.stop();toast('Paired. Throw something!')};
+ c.onclose=()=>{clearInterval(window.ka);setStatus(false,'Disconnected');abortRx();if(ackWait){ackWait();ackWait=null}};c.onmessage=onMsg}
 
 const box=(h,b)=>{sheet.hidden=false;sheet.innerHTML='<div class="box"><h2>'+h+'</h2>'+b+'</div>'};
 const er=(t,bad=true)=>{const e=$('#er');if(e){e.className=bad?'err':'';e.textContent=t}};
@@ -173,7 +174,7 @@ $('#pairBtn').onclick=menu;
 
 /* ---------- send ---------- */
 const files=[];let chain=Promise.resolve(),cur=null;
-function prog(p){$('#prog').style.width=p*100+'%'}
+function prog(p,label){$('#prog').style.width=p*100+'%';const e=$('#pct');if(!p){e.hidden=true;return}e.hidden=false;e.textContent=(label||'Sending')+' '+Math.floor(p*100)+'%'}
 function showNext(){$('#more').textContent=files.length>1?'+'+(files.length-1)+' queued':'';
  $('#empty').style.display=files.length?'none':'flex';if(!files.length)return;
  const f=files[0],c=card(f,'me'),r=R();let px=r.width/2-84,py=r.height/2-45;c.style.transform=`translate(${px}px,${py}px)`;stage.appendChild(c);cur=c;
@@ -198,13 +199,17 @@ function throwOut(c,f,edge,px,py,v,r){const cx=px+84,cy=py+45,pos=(edge==='left'
  files.shift();const meta={edge,pos:clamp(pos,0,1),v:{x:v.x/r.width,y:v.y/r.height}};
  chain=chain.then(()=>sendFile(f,meta)).catch(()=>toast('Transfer failed')).then(()=>{prog(0)});setTimeout(showNext,260)}
 async function sendFile(f,meta){const id=Math.random().toString(36).slice(2),n=Math.ceil(f.size/CH);
- ch.send(JSON.stringify({t:'meta',id,name:f.name,size:f.size,type:f.type,n,...meta}));
- const BIG=CH*64;let i=0,lp=0;
+ ack=0;ch.send(JSON.stringify({t:'meta',id,name:f.name,size:f.size,type:f.type,n,...meta}));
+ const BIG=CH*64,MAXB=4194304,WIN=Velo?33554432:67108864;let sent=0,lp=0;prog(0.0001);
+ const waitBuf=()=>new Promise(r=>{const t=setInterval(()=>{if(ch.readyState!=='open'||ch.bufferedAmount<=1048576){clearInterval(t);ch.onbufferedamountlow=null;r()}},50);ch.onbufferedamountlow=()=>{clearInterval(t);ch.onbufferedamountlow=null;r()}});
  for(let off=0;off<f.size;off+=BIG){const big=await f.slice(off,off+BIG).arrayBuffer();
   for(let o=0;o<big.byteLength;o+=CH){if(ch.readyState!=='open')throw 0;
-   if(ch.bufferedAmount>16777216)await new Promise(r=>{ch.onbufferedamountlow=()=>{ch.onbufferedamountlow=null;r()}});
-   ch.send(big.slice(o,o+CH));i++;const now=Date.now();if(now-lp>100||i===n){lp=now;prog(i/n)}}}
- ch.send(JSON.stringify({t:'end',id}))}
+   if(ch.bufferedAmount>MAXB)await waitBuf();
+   while(sent-ack>WIN){await new Promise(r=>ackWait=r);if(ch.readyState!=='open')throw 0}
+   const part=big.slice(o,o+CH);ch.send(part);sent+=part.byteLength;const now=Date.now();if(now-lp>150){lp=now;prog(Math.max(ack,0)/f.size*0.98+0.0001)}}}
+ ch.send(JSON.stringify({t:'end',id}));
+ while(ack<f.size&&ch.readyState==='open')await new Promise(r=>ackWait=r);prog(1);await new Promise(r=>setTimeout(r,400))}
+let ack=0,ackWait=null;
 function addFiles(l){for(const f of l)files.push(f);if(!cur||!cur.isConnected)showNext();else $('#more').textContent=files.length>1?'+'+(files.length-1)+' queued':''}
 $('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
 stage.ondragover=e=>e.preventDefault();stage.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)};
@@ -213,21 +218,24 @@ stage.ondragover=e=>e.preventDefault();stage.ondrop=e=>{e.preventDefault();if(e.
 /* In the app, chunks stream to Downloads/Velo through the plugin. In a browser they're kept in memory and saved with a button. */
 let rx=null,wq=Promise.resolve();const FLUSH=4194304;
 const b64=blob=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result.slice(f.result.indexOf(',')+1));f.readAsDataURL(blob)});
-function flush(w){if(!w.buf.length)return;const blob=new Blob(w.buf);w.buf=[];w.len=0;
- wq=wq.then(()=>b64(blob)).then(data=>Velo.writeChunk({id:w.id,data})).catch(()=>{w.bad=true})}
+function sendAck(n){try{ch&&ch.readyState==='open'&&ch.send(JSON.stringify({t:'ack',n}))}catch(e){}}
+function flush(w){if(!w.buf.length)return;const blob=new Blob(w.buf),upto=w.bytes;w.buf=[];w.len=0;
+ wq=wq.then(()=>b64(blob)).then(data=>Velo.writeChunk({id:w.id,data})).catch(()=>{w.bad=true}).then(()=>sendAck(upto))}
 function abortRx(){if(!rx)return;const w=rx;rx=null;w.g.remove();if(Velo)wq=wq.then(()=>Velo.endFile({id:w.id,ok:false})).catch(()=>{})}
 function onMsg(e){if(typeof e.data==='string'){const m=JSON.parse(e.data);
-  if(m.t==='meta'){const r=R(),side=OPP[m.edge],g=card(m,'ghost'),b=document.createElement('div');b.className='bar';b.innerHTML='<i></i>';g.append(b);stage.appendChild(g);
+  if(m.t==='ping')return;if(m.t==='ack'){ack=m.n;if(ackWait){const f=ackWait;ackWait=null;f()}return}
+  if(m.t==='meta'){const r=R(),side=OPP[m.edge],g=card(m,'ghost'),b=document.createElement('div');b.className='bar';b.innerHTML='<i></i>';g.append(b);const pc_=document.createElement('div');pc_.className='pc';pc_.textContent='0%';g.append(pc_);stage.appendChild(g);
    const cw=168,chh=90,cross=side==='left'||side==='right'?clamp(m.pos*r.height-chh/2,10,r.height-chh-10):clamp(m.pos*r.width-cw/2,10,r.width-cw-10);
    const sx=side==='left'?-cw-10:side==='right'?r.width+10:cross,sy=side==='top'?-chh-10:side==='bottom'?r.height+10:cross;
    const ex=side==='left'?r.width*.25:side==='right'?r.width*.75-cw:cross,ey=side==='top'?r.height*.25:side==='bottom'?r.height*.75-chh:cross;
    const spd=Math.max(.3,Math.hypot(m.v.x*r.width,m.v.y*r.height)),dur=clamp(Math.hypot(ex-sx,ey-sy)/spd,350,1100);
    edgeFlash(side,true);setTimeout(()=>edgeFlash(side,false),500);
    g.style.transform=`translate(${ex}px,${ey}px)`;g.animate([{transform:`translate(${sx}px,${sy}px)`},{transform:`translate(${ex}px,${ey}px)`}],{duration:dur,easing:'cubic-bezier(.1,.8,.2,1)'});
-   rx={m,g,bar:b.firstChild,id:m.id,buf:[],parts:[],len:0,got:0,bad:false};if(Velo){const w=rx;wq=wq.then(()=>Velo.beginFile({id:w.id,name:w.m.name})).catch(()=>{w.bad=true})}}
+   rx={m,g,bar:b.firstChild,pct:pc_,id:m.id,buf:[],parts:[],len:0,got:0,bytes:0,lp:0,bad:false};if(Velo){const w=rx;wq=wq.then(()=>Velo.beginFile({id:w.id,name:w.m.name})).catch(()=>{w.bad=true})}}
   else if(m.t==='end'&&rx){const w=rx,{m:mm,g}=w;rx=null;
-   g.animate([{opacity:1},{opacity:0}],{duration:250}).onfinish=()=>g.remove();if(Velo){flush(w);wq=wq.then(()=>Velo.endFile({id:w.id,ok:!w.bad})).then(()=>w.bad?toast('Couldn’t save '+mm.name):tray(mm)).catch(()=>toast('Couldn’t save '+mm.name))}else tray(mm,new Blob(w.parts,{type:mm.type||'application/octet-stream'}))}}
- else if(rx){if(Velo){rx.buf.push(e.data);rx.len+=e.data.byteLength;if(rx.len>=FLUSH)flush(rx)}else rx.parts.push(e.data);rx.got++;rx.bar.style.width=Math.min(100,rx.got/Math.max(rx.m.n,1)*100)+'%'}}
+   g.animate([{opacity:1},{opacity:0}],{duration:250}).onfinish=()=>g.remove();if(Velo){flush(w);prog(0);wq=wq.then(()=>Velo.endFile({id:w.id,ok:!w.bad})).then(()=>w.bad?toast('Couldn’t save '+mm.name):tray(mm)).catch(()=>toast('Couldn’t save '+mm.name))}else{sendAck(w.bytes);prog(0);tray(mm,new Blob(w.parts,{type:mm.type||'application/octet-stream'}))}}}
+ else if(rx){rx.bytes+=e.data.byteLength;if(Velo){rx.buf.push(e.data);rx.len+=e.data.byteLength;if(rx.len>=FLUSH)flush(rx)}else{rx.parts.push(e.data);if(rx.bytes-(rx.ak||0)>=FLUSH){rx.ak=rx.bytes;sendAck(rx.bytes)}}rx.got++;
+  const now=Date.now();if(now-rx.lp>150||rx.bytes>=rx.m.size){rx.lp=now;const p=Math.min(1,rx.bytes/Math.max(rx.m.size,1));rx.bar.style.width=p*100+'%';rx.pct.textContent=Math.floor(p*100)+'%';prog(Math.max(p,0.0001),'Receiving')}}}
 function tray(m,blob){const it=document.createElement('div');it.className='it';
  const n=document.createElement('div');n.className='nm';n.textContent=m.name+' · '+fmt(m.size);it.append(n);
  if(blob){const b=document.createElement('button');b.innerHTML=ic('download')+'Save';
