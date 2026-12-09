@@ -91,7 +91,7 @@ textarea,input{border-radius:10px}
 <script src="capacitor.js"></script>
 <script>
 const $=s=>document.querySelector(s),stage=$('#stage'),sheet=$('#sheet');
-const OPP={left:'right',right:'left',top:'bottom',bottom:'top'},CH=16384,T=56;
+const OPP={left:'right',right:'left',top:'bottom',bottom:'top'},CH=65536,T=56;
 const ic=(n,s=16)=>'<svg class="ic" width="'+s+'" height="'+s+'"><use href="#i-'+n+'"/></svg>';
 const fmt=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
 const R=()=>stage.getBoundingClientRect(),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -122,7 +122,7 @@ function setStatus(on,t){link=on;$('#st').className=on?'on':'';$('#st span').tex
 function mk(){if(pc)pc.close();pc=new RTCPeerConnection({iceServers:[]});pc.oniceconnectionstatechange=()=>{if(!link)$('#st span').textContent='ICE '+pc.iceConnectionState};
  pc.onconnectionstatechange=()=>{if(['failed','disconnected','closed'].includes(pc.connectionState)){setStatus(false,'Disconnected')}}}
 const gathered=()=>new Promise(r=>{if(pc.iceGatheringState==='complete')return r();pc.addEventListener('icegatheringstatechange',()=>pc.iceGatheringState==='complete'&&r());setTimeout(r,4000)});
-function wire(c){ch=c;c.binaryType='arraybuffer';c.bufferedAmountLowThreshold=262144;
+function wire(c){ch=c;c.binaryType='arraybuffer';c.bufferedAmountLowThreshold=4194304;
  c.onopen=()=>{setStatus(true,'Connected');sheet.hidden=true;Net.stop();toast('Paired. Throw something!')};
  c.onclose=()=>{setStatus(false,'Disconnected');abortRx()};c.onmessage=onMsg}
 
@@ -139,9 +139,9 @@ function menu(){if(!Velo){join();return}
 
 async function host(){
  mk();wire(pc.createDataChannel('velo'));myPin=pin();
- box('Host','<p>Enter this code on the other device.</p><div class="pin">'+myPin+'</div><p class="sz" id="url"></p><p id="er">Waiting for the other device…</p><div class="row"><button id="bx">Cancel</button></div>');
+ box('Host','<p>Enter this code on the other device.</p><div class="pin">'+myPin+'</div><p id="url" style="font-size:14px">Getting this phone’s address…</p><p id="er">Waiting for the other device…</p><div class="row"><button id="bx">Cancel</button></div>');
  $('#bx').onclick=cancel;
- try{const r=await Net.startHost({code:myPin});const u=$('#url');if(r&&r.url&&u)u.textContent='On a computer? Open '+r.url+' in its browser and enter the code there.'}
+ try{const r=await Net.startHost({code:myPin});const u=$('#url');if(u){if(r&&r.url)u.innerHTML='On a computer? Open <b class="pin" style="font-size:16px;user-select:all">'+r.url+'</b> in its browser and enter the code there.';else u.textContent='On a computer? Open http://<this phone’s Wi-Fi IP>:'+((r&&r.port)||8765)+' in its browser. Find the IP in Wi-Fi settings → your network.'}}
  catch(e){er('Couldn’t start. Is Wi-Fi on?')}}
 
 function join(){
@@ -199,9 +199,11 @@ function throwOut(c,f,edge,px,py,v,r){const cx=px+84,cy=py+45,pos=(edge==='left'
  chain=chain.then(()=>sendFile(f,meta)).catch(()=>toast('Transfer failed')).then(()=>{prog(0)});setTimeout(showNext,260)}
 async function sendFile(f,meta){const id=Math.random().toString(36).slice(2),n=Math.ceil(f.size/CH);
  ch.send(JSON.stringify({t:'meta',id,name:f.name,size:f.size,type:f.type,n,...meta}));
- for(let i=0;i<n;i++){if(ch.readyState!=='open')throw 0;const b=await f.slice(i*CH,(i+1)*CH).arrayBuffer();
-  if(ch.bufferedAmount>1048576)await new Promise(r=>{ch.onbufferedamountlow=()=>{ch.onbufferedamountlow=null;r()}});
-  ch.send(b);prog((i+1)/n)}
+ const BIG=CH*64;let i=0,lp=0;
+ for(let off=0;off<f.size;off+=BIG){const big=await f.slice(off,off+BIG).arrayBuffer();
+  for(let o=0;o<big.byteLength;o+=CH){if(ch.readyState!=='open')throw 0;
+   if(ch.bufferedAmount>16777216)await new Promise(r=>{ch.onbufferedamountlow=()=>{ch.onbufferedamountlow=null;r()}});
+   ch.send(big.slice(o,o+CH));i++;const now=Date.now();if(now-lp>100||i===n){lp=now;prog(i/n)}}}
  ch.send(JSON.stringify({t:'end',id}))}
 function addFiles(l){for(const f of l)files.push(f);if(!cur||!cur.isConnected)showNext();else $('#more').textContent=files.length>1?'+'+(files.length-1)+' queued':''}
 $('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
@@ -209,7 +211,7 @@ stage.ondragover=e=>e.preventDefault();stage.ondrop=e=>{e.preventDefault();if(e.
 
 /* ---------- receive ---------- */
 /* In the app, chunks stream to Downloads/Velo through the plugin. In a browser they're kept in memory and saved with a button. */
-let rx=null,wq=Promise.resolve();const FLUSH=524288;
+let rx=null,wq=Promise.resolve();const FLUSH=4194304;
 const b64=blob=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result.slice(f.result.indexOf(',')+1));f.readAsDataURL(blob)});
 function flush(w){if(!w.buf.length)return;const blob=new Blob(w.buf);w.buf=[];w.len=0;
  wq=wq.then(()=>b64(blob)).then(data=>Velo.writeChunk({id:w.id,data})).catch(()=>{w.bad=true})}

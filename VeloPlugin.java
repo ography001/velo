@@ -469,11 +469,12 @@ public class VeloPlugin extends Plugin {
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 for (InetAddress a : Collections.list(ni.getInetAddresses())) {
-                    if (!(a instanceof Inet4Address) || !a.isSiteLocalAddress()) continue;
+                    if (!(a instanceof Inet4Address)) continue;
+                    if (!a.isSiteLocalAddress()) { if (fallback == null) fallback = a.getHostAddress(); continue; }
                     String n = ni.getName();
                     // wlan0 = normal Wi-Fi; ap0/swlan0/wlan1 = this phone's own hotspot
                     if (n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan")) return a.getHostAddress();
-                    if (fallback == null) fallback = a.getHostAddress();
+                    fallback = a.getHostAddress();
                 }
             }
         } catch (SocketException ignored) {}
