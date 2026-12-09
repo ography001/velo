@@ -88,6 +88,7 @@ textarea,input{border-radius:10px}
 </div>
 <div id="tray"><h4><svg class="ic" width="13" height="13"><use href="#i-inbox"/></svg>Received</h4><div id="list"></div></div>
 <div id="sheet" hidden></div><div id="toast"></div>
+<script src="capacitor.js"></script>
 <script>
 const $=s=>document.querySelector(s),stage=$('#stage'),sheet=$('#sheet');
 const OPP={left:'right',right:'left',top:'bottom',bottom:'top'},CH=16384,T=56;
@@ -105,7 +106,7 @@ function card(f,cls){const c=document.createElement('div');c.className='card '+c
 /* ---------- connection ---------- */
 let pc,ch,myPin,link=false;
 /* Velo = native plugin (only inside the Android app). */
-const Velo=window.Capacitor&&Capacitor.isNativePlatform&&Capacitor.isNativePlatform()?Capacitor.registerPlugin('Velo'):null;
+const Velo=window.Capacitor&&Capacitor.isNativePlatform&&Capacitor.isNativePlatform()?(Capacitor.registerPlugin?Capacitor.registerPlugin('Velo'):Capacitor.Plugins&&Capacitor.Plugins.Velo)||null:null;
 /* Net = one interface for both worlds: the app talks to the plugin, a plain browser talks to the phone over a WebSocket. */
 const Net=Velo?{on:(e,f)=>Velo.addListener(e,f),startHost:o=>Velo.startHost(o),join:o=>Velo.join(o),signal:o=>Velo.signal(o),stop:()=>Velo.stop()}
 :{addr:'',ws:null,L:{},on(e,f){this.L[e]=f},
